@@ -4,7 +4,8 @@ A Django REST backend for an AI-powered lesson plan generator with:
 
 - teacher and admin roles
 - JWT authentication
-- local Ollama-powered lesson plan generation
+- Gmail-based account creation/sign-in with Google ID tokens
+- OpenAI-powered lesson plan generation with `gpt-5-mini`
 - saved lesson plans with editing support
 - lesson template management
 - text and PDF export
@@ -15,7 +16,7 @@ A Django REST backend for an AI-powered lesson plan generator with:
 
 - Teachers can register, log in, create lesson plans, generate AI content, update saved plans, and export plans.
 - Administrators can manage users, manage lesson templates, and monitor system usage through an admin-only dashboard endpoint.
-- Local Ollama generation is isolated behind a service layer so the AI model can be swapped or tuned later.
+- OpenAI lesson generation is isolated behind a service layer so the model can be swapped or tuned later.
 - ACLEDA payment integration is isolated behind a gateway service so session opening, status checks, callback handling, and redirect payload generation stay consistent.
 
 ## Quick Start
@@ -33,7 +34,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-3. Copy the environment file and configure local Ollama:
+3. Copy the environment file and configure OpenAI:
 
 ```bash
 cp .env.example .env
@@ -42,17 +43,12 @@ cp .env.example .env
 Then edit `.env` and set:
 
 - `DJANGO_SECRET_KEY` to a long secret value of at least 32 characters
-- `OLLAMA_MODEL` to the local model you want to use, such as `llama3.2:latest`
-- `OLLAMA_BASE_URL` only if your local Ollama server is not using the default address
+- `GOOGLE_OAUTH_CLIENT_IDS` to your Google OAuth client ID, or a comma-separated list if multiple frontend clients can sign in
+- `GOOGLE_WEB_CLIENT_ID` to the browser-facing Google web client ID used by the login page
+- `OPENAI_API_KEY` to your OpenAI API key
+- `OPENAI_MODEL` to the model you want to use, such as `gpt-5-mini`
 
 Set the ACLEDA merchant credentials in `.env` before using the payment endpoints.
-
-Before calling the lesson plan generation endpoints, make sure Ollama is running and the model is available locally:
-
-```bash
-ollama serve
-ollama pull llama3.2
-```
 
 4. Run migrations:
 
@@ -74,7 +70,9 @@ python manage.py runserver
 
 ## Main API Endpoints
 
+- `GET /login/` Gmail sign-in page
 - `POST /api/auth/register/`
+- `POST /api/auth/google/`
 - `POST /api/auth/token/`
 - `POST /api/auth/token/refresh/`
 - `GET|PATCH /api/auth/profile/`
@@ -149,10 +147,11 @@ Optional ACLEDA environment variables:
 
 ## Notes
 
-- By default, lesson generation uses `OLLAMA_MODEL=llama3.2:latest`.
-- The lesson plan generator calls Ollama's local `/api/chat` endpoint and requests structured JSON that matches the lesson plan schema.
+- By default, lesson generation uses `OPENAI_MODEL=gpt-5-mini`.
+- The lesson plan generator calls the OpenAI Responses API and requests structured output that matches the lesson plan schema.
+- The browser login page at `/login/` uses Google Identity Services and posts the returned ID token to `/api/auth/google/`.
 - If `DJANGO_SECRET_KEY` is too short, JWT operations may log an `InsecureKeyLengthWarning`.
-- If Ollama is not running or the configured model has not been pulled locally, lesson plan generation returns an error response.
+- If `OPENAI_API_KEY` is missing, invalid, or the OpenAI API is temporarily unavailable, lesson plan generation returns an error response.
 - Simple request/response examples are available in `API_REQUEST_RESPONSE.md`.
 - ACLEDA callback and return URLs must be publicly reachable by the bank in real deployments.
 - The return URL endpoint does not call ACLEDA automatically anymore; use `refresh-status` when you want to check the latest bank status.

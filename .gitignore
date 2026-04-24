@@ -1,1 +1,11 @@
 
+tasks/
+
+tasks/*
+.codex
+AGENTS.md
+skills-lock.json
+.agents/
+.agents/*
+.env.**
+.env

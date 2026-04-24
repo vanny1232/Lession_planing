@@ -1,10 +1,18 @@
-import logging
 import json
-import socket
-from urllib import error, request
+import logging
+import time
 
 from django.conf import settings
-from pydantic import BaseModel, ValidationError
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AuthenticationError,
+    BadRequestError,
+    OpenAI,
+    RateLimitError,
+)
+from pydantic import BaseModel
 
 
 logger = logging.getLogger(__name__)
@@ -38,30 +46,85 @@ class GeneratedLessonPlanSchema(BaseModel):
 
 class LessonPlanGenerationService:
     def __init__(self):
-        if not settings.OLLAMA_MODEL:
+        if not settings.OPENAI_API_KEY:
             raise LessonPlanGenerationError(
-                "OLLAMA_MODEL is not configured. Create a .env file in the project root "
-                "(for example: cp .env.example .env), set OLLAMA_MODEL, and restart the "
-                "server before generating lesson plans."
+                "OPENAI_API_KEY is not configured. Create a .env file in the project "
+                "root, set OPENAI_API_KEY, and restart the server before generating "
+                "lesson plans."
             )
 
-        self.api_url = f"{settings.OLLAMA_BASE_URL.rstrip('/')}/chat"
-        self.timeout = settings.OLLAMA_TIMEOUT
+        if not settings.OPENAI_MODEL:
+            raise LessonPlanGenerationError(
+                "OPENAI_MODEL is not configured. Set OPENAI_MODEL in your .env file "
+                "and restart the server before generating lesson plans."
+            )
+
+        self.model = settings.OPENAI_MODEL
+        self.timeout = settings.OPENAI_TIMEOUT
+        self.max_retries = settings.OPENAI_MAX_RETRIES
+        self.client = OpenAI(
+            api_key=settings.OPENAI_API_KEY,
+            timeout=self.timeout,
+            max_retries=0,
+        )
 
     def generate(self, lesson_plan):
-        try:
-            response_data = self._send_chat_request(lesson_plan)
-            parsed_output = self._parse_structured_output(response_data)
-        except error.HTTPError as exc:
-            raise self._handle_http_error(exc) from exc
-        except (error.URLError, TimeoutError, socket.timeout) as exc:
-            self._log_ollama_error("connection", exc)
-            raise LessonPlanGenerationError(
-                "Could not connect to Ollama. Make sure Ollama is running locally and try again.",
-                status_code=503,
-            ) from exc
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = self.client.responses.parse(
+                    model=self.model,
+                    input=self._build_input_messages(lesson_plan),
+                    text_format=GeneratedLessonPlanSchema,
+                )
+                parsed_output = response.output_parsed
 
-        return parsed_output.model_dump()
+                if parsed_output is None:
+                    raise self._build_unparsed_response_error(response)
+
+                return parsed_output.model_dump()
+            except (APIConnectionError, APITimeoutError, RateLimitError) as exc:
+                if attempt == self.max_retries:
+                    self._log_openai_error("transient", exc)
+                    raise LessonPlanGenerationError(
+                        "OpenAI is temporarily unavailable. Please try again.",
+                        status_code=503,
+                    ) from exc
+
+                self._sleep_before_retry(attempt, exc)
+            except AuthenticationError as exc:
+                self._log_openai_error("authentication", exc)
+                raise LessonPlanGenerationError(
+                    "OpenAI authentication failed. Check OPENAI_API_KEY and try again.",
+                    status_code=503,
+                ) from exc
+            except BadRequestError as exc:
+                self._log_openai_error("bad-request", exc)
+                raise LessonPlanGenerationError(
+                    f"OpenAI request failed: {exc}",
+                    status_code=502,
+                ) from exc
+            except APIStatusError as exc:
+                if exc.status_code in {408, 429} or exc.status_code >= 500:
+                    if attempt == self.max_retries:
+                        self._log_openai_error("status", exc)
+                        raise LessonPlanGenerationError(
+                            "OpenAI is temporarily unavailable. Please try again.",
+                            status_code=503,
+                        ) from exc
+
+                    self._sleep_before_retry(attempt, exc)
+                    continue
+
+                self._log_openai_error("status", exc)
+                raise LessonPlanGenerationError(
+                    f"OpenAI request failed: {exc}",
+                    status_code=502,
+                ) from exc
+
+        raise LessonPlanGenerationError(
+            "OpenAI is temporarily unavailable. Please try again.",
+            status_code=503,
+        )
 
     def _build_prompt(self, lesson_plan):
         objectives = "\n".join(
@@ -89,116 +152,62 @@ class LessonPlanGenerationService:
             "- Provide specific assessment methods.\n"
             "- Make the language suitable for teachers.\n"
             "- Return concise but useful classroom-ready content.\n"
-            "- Return only JSON with no markdown or explanation.\n\n"
-            "Use this JSON schema exactly:\n"
-            f"{json.dumps(GeneratedLessonPlanSchema.model_json_schema(), indent=2)}\n"
+            "- Return only the structured lesson plan with no markdown or explanation.\n"
         )
 
-    def _send_chat_request(self, lesson_plan):
-        payload = {
-            "model": settings.OLLAMA_MODEL,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are an expert curriculum designer for K-12 education. "
-                        "Create practical, classroom-ready lesson plans that are "
-                        "age-appropriate, well-paced, and easy for teachers to follow. "
-                        "Return only valid JSON."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": self._build_prompt(lesson_plan),
-                }
-            ],
-            "format": GeneratedLessonPlanSchema.model_json_schema(),
-            "stream": False,
-        }
-        http_request = request.Request(
-            self.api_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
+    def _build_input_messages(self, lesson_plan):
+        return [
+            {
+                "role": "system",
+                "content": (
+                    "You are an expert curriculum designer for K-12 education. "
+                    "Create practical, classroom-ready lesson plans that are "
+                    "age-appropriate, well-paced, and easy for teachers to follow."
+                ),
             },
-            method="POST",
-        )
+            {
+                "role": "user",
+                "content": self._build_prompt(lesson_plan),
+            },
+        ]
 
-        with request.urlopen(http_request, timeout=self.timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
-
-    def _parse_structured_output(self, response_data):
-        content = response_data.get("message", {}).get("content", "").strip()
-        if not content:
-            reason = response_data.get("done_reason", "")
-            detail = f" ({reason})" if reason else ""
-            raise LessonPlanGenerationError(
-                f"Ollama returned an empty lesson plan response{detail}. Please try again.",
-                status_code=502,
-            )
-
-        try:
-            return GeneratedLessonPlanSchema.model_validate_json(content)
-        except ValidationError as exc:
-            self._log_ollama_error("validation", exc)
-            raise LessonPlanGenerationError(
-                "Ollama did not return a valid structured lesson plan. Please try again.",
-                status_code=502,
-            ) from exc
-
-    def _handle_http_error(self, exc):
-        error_message = self._extract_http_error_message(exc)
-        self._log_ollama_error(
-            "http",
-            f"status={exc.code} message={error_message or exc.reason}",
-        )
-
-        if exc.code == 404:
+    def _build_unparsed_response_error(self, response):
+        refusal = self._extract_refusal(response)
+        if refusal:
             return LessonPlanGenerationError(
-                f"Ollama model '{settings.OLLAMA_MODEL}' is not available locally. "
-                f"Run `ollama pull {settings.OLLAMA_MODEL}` and try again.",
-                status_code=503,
-            )
-
-        if exc.code >= 500:
-            return LessonPlanGenerationError(
-                "Ollama returned a server error. Please try again.",
-                status_code=502,
-            )
-
-        if error_message:
-            return LessonPlanGenerationError(
-                f"Ollama request failed: {error_message}",
-                status_code=502,
+                f"OpenAI refused to generate the lesson plan: {refusal}",
+                status_code=422,
             )
 
         return LessonPlanGenerationError(
-            "Ollama request failed. Please try again.",
+            "OpenAI did not return a valid structured lesson plan. Please try again.",
             status_code=502,
         )
 
-    def _extract_http_error_message(self, exc):
-        try:
-            response_body = exc.read().decode("utf-8")
-        except Exception:
-            return ""
-
-        try:
-            parsed_body = json.loads(response_body)
-        except json.JSONDecodeError:
-            return response_body.strip()
-
-        if isinstance(parsed_body, dict):
-            error_payload = parsed_body.get("error", "")
-            if isinstance(error_payload, dict):
-                return str(error_payload.get("message", "")).strip()
-            return str(error_payload).strip()
-
+    def _extract_refusal(self, response):
+        for output in response.output:
+            if getattr(output, "type", "") != "message":
+                continue
+            for content in getattr(output, "content", []):
+                if getattr(content, "type", "") == "refusal":
+                    return getattr(content, "refusal", "").strip()
         return ""
 
-    def _log_ollama_error(self, error_type, exc):
+    def _sleep_before_retry(self, attempt, exc):
+        delay = 2**attempt
         logger.warning(
-            "Ollama %s error during lesson plan generation: %s",
+            "Transient OpenAI error during lesson plan generation on attempt %s/%s. "
+            "Retrying in %ss: %s",
+            attempt + 1,
+            self.max_retries + 1,
+            delay,
+            exc,
+        )
+        time.sleep(delay)
+
+    def _log_openai_error(self, error_type, exc):
+        logger.warning(
+            "OpenAI %s error during lesson plan generation: %s",
             error_type,
             exc,
         )

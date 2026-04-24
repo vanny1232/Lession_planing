@@ -6,6 +6,12 @@ Base URL:
 http://127.0.0.1:8000/api/
 ```
 
+Frontend login page:
+
+```text
+http://127.0.0.1:8000/login/
+```
+
 Auth header for protected endpoints:
 
 ```http
@@ -63,6 +69,68 @@ POST /api/auth/register/
   "first_name": "John",
   "last_name": "Doe"
 }
+
+## 2A. Sign In Or Create Account With Gmail
+
+### Request
+
+```http
+POST /api/auth/google/
+```
+
+```json
+{
+  "id_token": "google_id_token_here"
+}
+```
+
+### Response When A New Teacher Is Created
+
+```json
+{
+  "refresh": "refresh_token_here",
+  "access": "access_token_here",
+  "created": true,
+  "user": {
+    "id": 1,
+    "username": "teacher01",
+    "email": "teacher01@gmail.com",
+    "first_name": "John",
+    "last_name": "Doe",
+    "role": "teacher",
+    "is_active": true,
+    "date_joined": "2026-04-01T13:00:00Z"
+  }
+}
+```
+
+### Response When The Gmail Account Already Exists
+
+```json
+{
+  "refresh": "refresh_token_here",
+  "access": "access_token_here",
+  "created": false,
+  "user": {
+    "id": 1,
+    "username": "teacher01",
+    "email": "teacher01@gmail.com",
+    "first_name": "John",
+    "last_name": "Doe",
+    "role": "teacher",
+    "is_active": true,
+    "date_joined": "2026-04-01T13:00:00Z"
+  }
+}
+```
+
+### Error Response
+
+```json
+{
+  "detail": "Invalid Google ID token."
+}
+```
 ```
 
 ## 3. Login
@@ -297,7 +365,7 @@ POST /api/lesson-plans/generate/
     ]
   },
   "status": "generated",
-  "ai_model": "llama3.2:latest",
+  "ai_model": "gpt-5-mini",
   "last_generated_at": "2026-04-01T13:15:00Z",
   "created_at": "2026-04-01T13:15:00Z",
   "updated_at": "2026-04-01T13:15:00Z"
@@ -364,7 +432,7 @@ POST /api/lesson-plans/1/generate/
     ]
   },
   "status": "generated",
-  "ai_model": "llama3.2:latest",
+  "ai_model": "gpt-5-mini",
   "last_generated_at": "2026-04-01T13:20:00Z",
   "created_at": "2026-04-01T13:10:00Z",
   "updated_at": "2026-04-01T13:20:00Z"

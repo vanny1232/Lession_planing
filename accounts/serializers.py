@@ -1,6 +1,10 @@
+from typing import Any
+
 from django.contrib.auth import get_user_model
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
+
+from .services import normalize_email
 
 User = get_user_model()
 
@@ -21,14 +25,29 @@ class UserSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "role", "is_active", "date_joined"]
 
 
-class ProfileSerializer(serializers.ModelSerializer):
+class EmailNormalizationMixin:
+    """Normalize email addresses and enforce case-insensitive uniqueness."""
+
+    def validate_email(self, value: str) -> str:
+        normalized = normalize_email(value)
+        queryset = User.objects.filter(email__iexact=normalized)
+        if getattr(self, "instance", None) is not None:
+            queryset = queryset.exclude(pk=self.instance.pk)
+        if queryset.exists():
+            raise serializers.ValidationError(
+                "A user with that email already exists."
+            )
+        return normalized
+
+
+class ProfileSerializer(EmailNormalizationMixin, serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ["id", "username", "email", "first_name", "last_name", "role"]
         read_only_fields = ["id", "username", "role"]
 
 
-class RegisterSerializer(serializers.ModelSerializer):
+class RegisterSerializer(EmailNormalizationMixin, serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, min_length=8)
     password_confirm = serializers.CharField(write_only=True, min_length=8)
 
@@ -55,14 +74,14 @@ class RegisterSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         validated_data.pop("password_confirm")
         password = validated_data.pop("password")
-        user = User(**validated_data)
-        user.role = User.Roles.TEACHER
-        user.set_password(password)
-        user.save()
-        return user
+        return User.objects.create_user(
+            password=password,
+            role=User.Roles.TEACHER,
+            **validated_data,
+        )
 
 
-class UserAdminSerializer(serializers.ModelSerializer):
+class UserAdminSerializer(EmailNormalizationMixin, serializers.ModelSerializer):
     password = serializers.CharField(
         write_only=True,
         required=False,
@@ -93,10 +112,7 @@ class UserAdminSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         password = validated_data.pop("password")
-        user = User(**validated_data)
-        user.set_password(password)
-        user.save()
-        return user
+        return User.objects.create_user(password=password, **validated_data)
 
     def update(self, instance, validated_data):
         password = validated_data.pop("password", None)
@@ -106,6 +122,10 @@ class UserAdminSerializer(serializers.ModelSerializer):
             instance.set_password(password)
         instance.save()
         return instance
+
+
+class GoogleAuthSerializer(serializers.Serializer):
+    id_token = serializers.CharField(write_only=True, trim_whitespace=True)
 
 
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
@@ -120,3 +140,13 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         data = super().validate(attrs)
         data["user"] = UserSerializer(self.user).data
         return data
+
+
+def build_auth_response(user: User) -> dict[str, Any]:
+    """Return a token pair response matching the standard login endpoint."""
+    refresh = CustomTokenObtainPairSerializer.get_token(user)
+    return {
+        "refresh": str(refresh),
+        "access": str(refresh.access_token),
+        "user": UserSerializer(user).data,
+    }

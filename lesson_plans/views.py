@@ -137,7 +137,7 @@ class LessonPlanViewSet(viewsets.ModelViewSet):
         generated_plan = LessonPlanGenerationService().generate(lesson_plan)
         lesson_plan.generated_plan = generated_plan
         lesson_plan.status = LessonPlan.Status.GENERATED
-        lesson_plan.ai_model = settings.OLLAMA_MODEL
+        lesson_plan.ai_model = settings.OPENAI_MODEL
         lesson_plan.last_generated_at = timezone.now()
         lesson_plan.save(
             update_fields=[
